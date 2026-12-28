@@ -9,6 +9,7 @@ import google.generativeai as genai
 from google.generativeai.types import GenerationConfig
 
 MAX_NUM_TOKENS = 4096
+OMNIROUTE_PREFIX = "omniroute/"
 
 AVAILABLE_LLMS = [
     # Anthropic models
@@ -62,6 +63,39 @@ AVAILABLE_LLMS = [
 ]
 
 
+class _ModelChoices(list):
+    """argparse choices: AVAILABLE_LLMS plus any non-empty omniroute/<id>."""
+
+    def __contains__(self, value):
+        if list.__contains__(self, value):
+            return True
+        return (
+            isinstance(value, str)
+            and value.startswith(OMNIROUTE_PREFIX)
+            and len(value) > len(OMNIROUTE_PREFIX)
+        )
+
+
+MODEL_CHOICES = _ModelChoices(AVAILABLE_LLMS)
+
+
+def _omniroute_call(client, model, system_message, msg_history, msg, temperature):
+    """One chat call through OmniRoute; the omniroute/ prefix is stripped for the wire."""
+    new_msg_history = msg_history + [{"role": "user", "content": msg}]
+    response = client.chat.completions.create(
+        model=model[len(OMNIROUTE_PREFIX):],
+        messages=[
+            {"role": "system", "content": system_message},
+            *new_msg_history,
+        ],
+        temperature=temperature,
+        max_tokens=MAX_NUM_TOKENS,
+        n=1,
+    )
+    content = response.choices[0].message.content
+    return content, new_msg_history + [{"role": "assistant", "content": content}]
+
+
 # Get N responses from a single message, used for ensembling.
 @backoff.on_exception(backoff.expo, (openai.RateLimitError, openai.APITimeoutError))
 def get_batch_responses_from_llm(
@@ -77,7 +111,15 @@ def get_batch_responses_from_llm(
     if msg_history is None:
         msg_history = []
 
-    if 'gpt' in model:
+    if model.startswith(OMNIROUTE_PREFIX):
+        content, new_msg_history = [], []
+        for _ in range(n_responses):
+            c, hist = _omniroute_call(
+                client, model, system_message, msg_history, msg, temperature
+            )
+            content.append(c)
+            new_msg_history.append(hist)
+    elif 'gpt' in model:
         new_msg_history = msg_history + [{"role": "user", "content": msg}]
         response = client.chat.completions.create(
             model=model,
@@ -152,7 +194,11 @@ def get_response_from_llm(
     if msg_history is None:
         msg_history = []
 
-    if "claude" in model:
+    if model.startswith(OMNIROUTE_PREFIX):
+        content, new_msg_history = _omniroute_call(
+            client, model, system_message, msg_history, msg, temperature
+        )
+    elif "claude" in model:
         new_msg_history = msg_history + [
             {
                 "role": "user",
@@ -315,7 +361,13 @@ def extract_json_between_markers(llm_output):
 
 
 def create_client(model):
-    if model.startswith("claude-"):
+    if model.startswith(OMNIROUTE_PREFIX):
+        print(f"Using OmniRoute with model {model[len(OMNIROUTE_PREFIX):]}.")
+        return openai.OpenAI(
+            api_key=os.environ["OMNIROUTE_API_KEY"],
+            base_url=os.environ.get("OMNIROUTE_BASE_URL", "https://router.nixify.dev/v1"),
+        ), model
+    elif model.startswith("claude-"):
         print(f"Using Anthropic API with model {model}.")
         return anthropic.Anthropic(), model
     elif model.startswith("bedrock") and "claude" in model:
